@@ -37,9 +37,9 @@
  * @module ProtectLivestream
  */
 import { type ErrorEvent, type MessageEvent, WebSocket } from "undici";
+import { PROTECT_LIVESTREAM_HEARTBEAT_TIMEOUT, PROTECT_LIVESTREAM_MAX_MESSAGE_SIZE, PROTECT_LIVESTREAM_MAX_SEGMENT_SIZE } from "./settings.js";
 import events, { EventEmitter } from "node:events";
 import type { Nullable } from "./protect-types.js";
-import { PROTECT_LIVESTREAM_HEARTBEAT_TIMEOUT } from "./settings.js";
 import type { ProtectApi } from "./protect-api.js";
 import type { ProtectLogging } from "./protect-logging.js";
 import { Readable } from "node:stream";
@@ -61,6 +61,9 @@ enum ProtectLiveFrame {
 
 // Pre-computed set of valid livestream frame types for O(1) validation on the hot path.
 const VALID_LIVE_FRAMES: ReadonlySet<number> = new Set(Object.values(ProtectLiveFrame).filter((v): v is number => typeof v === "number"));
+
+// Livestream frame types that carry data for the segment under construction.
+const SEGMENT_DATA_FRAMES: ReadonlySet<number> = new Set([ ProtectLiveFrame.AUDIO, ProtectLiveFrame.MDAT, ProtectLiveFrame.MOOF, ProtectLiveFrame.VIDEO ]);
 
 // Reusable empty buffer to avoid allocating a new zero-length buffer each time partial packet data is consumed.
 const EMPTY_BUFFER: Buffer = Buffer.alloc(0);
@@ -396,6 +399,9 @@ export class ProtectLivestream extends EventEmitter {
       video: [] as Buffer[]
     };
 
+    // Track how many bytes the segment under construction holds so a segment that never ends can't grow without bound.
+    let currentSegmentSize = 0;
+
     // Keep any tail bytes that didn't form a full packet yet.
     let packetRemaining: Buffer = EMPTY_BUFFER;
 
@@ -413,6 +419,20 @@ export class ProtectLivestream extends EventEmitter {
       let buffer: Buffer | undefined;
 
       try {
+
+        const size = (event.data instanceof Blob) ? event.data.size : ((event.data instanceof ArrayBuffer) ? event.data.byteLength :
+          ((typeof event.data === "string") ? Buffer.byteLength(event.data) : 0));
+
+        // Reject anything that can't fit alongside the partial packet we're holding before we copy it.
+        if((packetRemaining.length + size) > PROTECT_LIVESTREAM_MAX_MESSAGE_SIZE) {
+
+          this.log.error("Livestream API: closing the connection: buffered data of %s bytes is over the %s byte limit.", packetRemaining.length + size,
+            PROTECT_LIVESTREAM_MAX_MESSAGE_SIZE);
+          packetRemaining = EMPTY_BUFFER;
+          this.ws?.close();
+
+          return;
+        }
 
         if(event.data instanceof Blob) {
 
@@ -446,6 +466,16 @@ export class ProtectLivestream extends EventEmitter {
 
       // If we have anything left from the last packet we processed, prepend it to this packet.
       if(packetRemaining.length > 0) {
+
+        if((packetRemaining.length + packet.length) > PROTECT_LIVESTREAM_MAX_MESSAGE_SIZE) {
+
+          this.log.error("Livestream API: closing the connection: buffered data of %s bytes is over the %s byte limit.", packetRemaining.length + packet.length,
+            PROTECT_LIVESTREAM_MAX_MESSAGE_SIZE);
+          packetRemaining = EMPTY_BUFFER;
+          this.ws?.close();
+
+          return;
+        }
 
         packet = Buffer.concat([ packetRemaining, packet ]);
         packetRemaining = EMPTY_BUFFER;
@@ -494,6 +524,23 @@ export class ProtectLivestream extends EventEmitter {
         const data = packet.subarray(dataStart, dataEnd);
         const timestamps: number[] = [];
 
+        if(SEGMENT_DATA_FRAMES.has(header)) {
+
+          currentSegmentSize += data.length;
+
+          if(currentSegmentSize > PROTECT_LIVESTREAM_MAX_SEGMENT_SIZE) {
+
+            this.log.error("Livestream API: closing the connection: segment of %s bytes is over the %s byte limit.", currentSegmentSize,
+              PROTECT_LIVESTREAM_MAX_SEGMENT_SIZE);
+            currentSegment = { audio: [], mdat: [], moof: [], video: [] };
+            currentSegmentSize = 0;
+            packetRemaining = EMPTY_BUFFER;
+            this.ws?.close();
+
+            return;
+          }
+        }
+
         // Figure out which data type we've got based on our header, and process it.
         switch(header as ProtectLiveFrame) {
 
@@ -513,6 +560,7 @@ export class ProtectLivestream extends EventEmitter {
             const audio = Buffer.concat(currentSegment.audio);
 
             completeSegment = Buffer.concat([ moof, mdat, video, audio ]);
+            currentSegmentSize = 0;
 
             if(this._stream) {
 
@@ -546,6 +594,7 @@ export class ProtectLivestream extends EventEmitter {
           // Beginning of segment. Create an empty segment to get started.
           case ProtectLiveFrame.BEGINSEGMENT:
 
+            currentSegmentSize = 0;
             currentSegment = {
 
               audio: [],

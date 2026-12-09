@@ -66,6 +66,7 @@
  * @module ProtectEvents
  */
 import type { Nullable } from "./protect-types.js";
+import { PROTECT_EVENTS_MAX_INFLATED_SIZE } from "./settings.js";
 import type { ProtectLogging } from "./protect-logging.js";
 import { promisify } from "node:util";
 import zlib from "node:zlib";
@@ -223,7 +224,8 @@ Promise<Nullable<Buffer | JSON | ProtectEventHeader | string>> {
 
   // Decompress the payload if the deflated flag is set, using async inflate to avoid blocking the event loop. For uncompressed payloads, we just slice past the header.
   const payload = packet.readUInt8(ProtectEventPacketHeader.DEFLATED) ?
-    await inflateAsync(packet.subarray(EVENT_PACKET_HEADER_SIZE)) : packet.subarray(EVENT_PACKET_HEADER_SIZE);
+    await inflateAsync(packet.subarray(EVENT_PACKET_HEADER_SIZE), { maxOutputLength: PROTECT_EVENTS_MAX_INFLATED_SIZE }) :
+    packet.subarray(EVENT_PACKET_HEADER_SIZE);
 
   // If it's an action frame, it can only have one format.
   if(frameType === ProtectEventPacketType.ACTION) {

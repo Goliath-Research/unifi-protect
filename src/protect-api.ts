@@ -58,15 +58,17 @@
  *
  * @module ProtectApi
  */
-import { Agent, type Dispatcher, type ErrorEvent, type MessageEvent, Pool, WebSocket, errors, interceptors, request } from "undici";
+import { type Agent, type Dispatcher, type ErrorEvent, type MessageEvent, Pool, WebSocket, errors, interceptors, request } from "undici";
 import type { DeepPartial, Nullable, ProtectCameraChannelConfigInterface, ProtectCameraConfig, ProtectCameraConfigInterface, ProtectChimeConfig,
   ProtectLightConfig, ProtectNvrBootstrap, ProtectNvrConfig, ProtectNvrUserConfig, ProtectSensorConfig, ProtectViewerConfig } from "./protect-types.js";
-import { PROTECT_API_ERROR_LIMIT, PROTECT_API_RETRY_INTERVAL, PROTECT_API_TIMEOUT } from "./settings.js";
+import { PROTECT_API_ERROR_LIMIT, PROTECT_API_RETRY_INTERVAL, PROTECT_API_TIMEOUT, PROTECT_EVENTS_MAX_MESSAGE_SIZE, PROTECT_LIVESTREAM_MAX_MESSAGE_SIZE }
+  from "./settings.js";
 import { type ProtectEventPacket, decodePacket } from "./protect-api-events.js";
 import { EventEmitter } from "node:events";
 import { ProtectLivestream } from "./protect-api-livestream.js";
 import type { ProtectLogging } from "./protect-logging.js";
 import { STATUS_CODES } from "node:http";
+import { createWebSocketAgent } from "./protect-ws-guard.js";
 import util from "node:util";
 
 // Protect controller status codes that indicate transient server-side issues. These should be kept in sync with the Undici retry interceptor's statusCodes list in
@@ -264,6 +266,7 @@ export class ProtectApi extends EventEmitter {
   private nvrAddress: string;
   private password: string;
   private username: string;
+  private livestreamWsAgent: Nullable<Agent>;
   private wsAgent: Nullable<Agent>;
 
   /**
@@ -337,6 +340,7 @@ export class ProtectApi extends EventEmitter {
     this.nvrAddress = "";
     this.password = "";
     this.username = "";
+    this.livestreamWsAgent = null;
     this.wsAgent = null;
   }
 
@@ -694,6 +698,17 @@ export class ProtectApi extends EventEmitter {
         let buffer: Buffer;
 
         try {
+
+          const size = (event.data instanceof Blob) ? event.data.size : ((event.data instanceof ArrayBuffer) ? event.data.byteLength :
+            ((typeof event.data === "string") ? Buffer.byteLength(event.data) : 0));
+
+          if(size > PROTECT_EVENTS_MAX_MESSAGE_SIZE) {
+
+            this.log.error("Realtime events API: closing the connection: message of %s bytes is over the %s byte limit.", size, PROTECT_EVENTS_MAX_MESSAGE_SIZE);
+            ws.close();
+
+            return;
+          }
 
           if(event.data instanceof Blob) {
 
@@ -1374,9 +1389,11 @@ export class ProtectApi extends EventEmitter {
     this._eventsWs?.close();
     this._eventsWs = null;
 
-    // Tear down the shared WebSocket agent.
+    // Tear down the WebSocket agents.
     void this.wsAgent?.destroy();
     this.wsAgent = null;
+    void this.livestreamWsAgent?.destroy();
+    this.livestreamWsAgent = null;
 
     if(this.nvrAddress) {
 
@@ -1401,19 +1418,19 @@ export class ProtectApi extends EventEmitter {
         .compose(ua, interceptors.retry({ maxRetries: 5, maxTimeout: 1500, methods: [ "DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT" ], minTimeout: 100,
           statusCodes: [ 400, 404, 429, 500, 502, 503, 504 ], timeoutFactor: 2 }));
 
-      // Create a shared agent for WebSocket connections. We use a dedicated HTTP/1.1 agent because WebSocket upgrades cannot use HTTP/2. Keepalive is enabled to allow
-      // TLS session reuse across WebSocket reconnections and to detect dead connections via TCP keepalive probes. Pipelining is disabled because WebSocket upgrades
-      // cannot be pipelined.
-      this.wsAgent = new Agent({
+      // Create agents for WebSocket connections. We use dedicated HTTP/1.1 agents because WebSocket upgrades cannot use HTTP/2. The events and livestream APIs get their
+      // own agents so that each enforces its own maximum message size before undici buffers a frame.
+      this.wsAgent = createWebSocketAgent(PROTECT_EVENTS_MAX_MESSAGE_SIZE,
+        (reason: string): void => {
 
-        allowH2: false,
-        connect: {
+          this.log.error("Realtime events API: closing the connection: %s.", reason);
+        });
 
-          keepAlive: true,
-          rejectUnauthorized: false
-        },
-        pipelining: 0
-      });
+      this.livestreamWsAgent = createWebSocketAgent(PROTECT_LIVESTREAM_MAX_MESSAGE_SIZE,
+        (reason: string): void => {
+
+          this.log.error("Livestream API: closing the connection: %s.", reason);
+        });
     }
   }
 
@@ -2173,19 +2190,19 @@ export class ProtectApi extends EventEmitter {
   }
 
   /**
-   * Access the shared WebSocket agent used for all WebSocket connections to the Protect controller.
+   * Access the WebSocket agent used for livestream WebSocket connections to the Protect controller.
    *
-   * @returns The shared Agent instance if available, `null` otherwise.
+   * @returns The livestream Agent instance if available, `null` otherwise.
    *
    * @remarks
-   * This agent is shared across the events WebSocket and all livestream instances. It uses HTTP/1.1 (required for WebSocket upgrades) with TCP keepalive enabled for
-   * TLS session reuse and dead connection detection.
+   * This agent is shared across all livestream instances. It uses HTTP/1.1 (required for WebSocket upgrades) with TCP keepalive enabled for TLS session reuse and dead
+   * connection detection, and rejects any message larger than a single livestream fragment.
    *
    * @internal
    */
   public get wsDispatcher(): Nullable<Agent> {
 
-    return this.wsAgent;
+    return this.livestreamWsAgent;
   }
 
   /**
