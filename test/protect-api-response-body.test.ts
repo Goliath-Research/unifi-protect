@@ -2,6 +2,7 @@
  * Controller responses must not be able to pin the client until the process hangs, or to make bootstrap and snapshot reads retain an unbounded body.
  *
  * The controller under test is a local stand-in that speaks the HTTP paths ProtectApi actually requests. It is not a substitute for the client.
+ * Run after `tsc`; these cases import the compiled library in dist/.
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
